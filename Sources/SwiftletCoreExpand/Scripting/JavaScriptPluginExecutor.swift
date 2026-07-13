@@ -21,6 +21,7 @@ import Foundation
 @preconcurrency import NIOCore
 @preconcurrency import NIOPosix
 @preconcurrency import NIOSSL
+import SwiftletCore
 
 // MARK: - HTTP Data Model
 
@@ -141,6 +142,12 @@ public final class JavaScriptPluginExecutor: @unchecked Sendable {
     )
     private let defaultConfig: ScriptConfiguration
 
+    /// An optional reference to the central routing engine, used to
+    /// power the `$proxy` global bridge.  When set, every JS execution
+    /// context receives a `$proxy` object whose `.select()` method
+    /// dispatches to `RoutingEngine.selectOption(inGroup:optionName:)`.
+    public let routingEngine: RoutingEngine?
+
     /// Monotonically‑increasing generation counter.  Incremented at
     /// the start of each `_execute` call so that stale HTTP callbacks
     /// from a previous execution are silently dropped.
@@ -158,8 +165,13 @@ public final class JavaScriptPluginExecutor: @unchecked Sendable {
 
     // MARK: - Initialisation
 
-    public init(defaultConfig: ScriptConfiguration = .default) {
+    /// - Parameters:
+    ///   - defaultConfig: Default execution configuration.
+    ///   - routingEngine: Optional central routing engine for `$proxy` bridge.
+    public init(defaultConfig: ScriptConfiguration = .default,
+                routingEngine: RoutingEngine? = nil) {
         self.defaultConfig = defaultConfig
+        self.routingEngine = routingEngine
     }
 
     // MARK: - Public API
@@ -278,6 +290,28 @@ public final class JavaScriptPluginExecutor: @unchecked Sendable {
                                                        config: config,
                                                        generation: generation)
             global?.setValue(httpClientObj, forProperty: "$httpClient")
+        }
+
+        // ── $proxy ─────────────────────────────────────────────────
+        // Injects a `$proxy` global object with a `.select(groupName,
+        // optionName)` method that bridges to RoutingEngine's
+        // `selectOption(inGroup:optionName:)` for dynamic proxy‑group
+        // mutation from JavaScript.
+        if let re = routingEngine {
+            let proxyObj = JSValue(newObjectIn: context)!
+            let selectBlock: @convention(block) (String, String) -> Void = {
+                groupName, optionName in
+                Task {
+                    try? await re.selectOption(
+                        inGroup: groupName, optionName: optionName
+                    )
+                }
+            }
+            proxyObj.setValue(
+                unsafeBitCast(selectBlock, to: AnyObject.self),
+                forProperty: "select"
+            )
+            global?.setValue(proxyObj, forProperty: "$proxy")
         }
 
         // ── Sanitise ───────────────────────────────────────────────

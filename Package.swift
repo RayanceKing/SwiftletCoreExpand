@@ -46,6 +46,7 @@ let package = Package(
                 .linkedFramework("CryptoKit"),
                 .linkedFramework("JavaScriptCore"),
                 .linkedFramework("Security"),
+                .linkedFramework("Network"),
             ]
         ),
         .testTarget(
