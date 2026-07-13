@@ -17,6 +17,7 @@ import Testing
 import Foundation
 @preconcurrency import Security
 @preconcurrency import NIOCore
+@preconcurrency import NIOPosix
 @preconcurrency import NIOEmbedded
 @testable import SwiftletCoreExpand
 
@@ -713,6 +714,299 @@ struct EndToEndMutationFlowTests {
         #expect(result.response.status == 403)
         #expect(result.response.body == "Blocked by SwiftletCoreExpand proxy")
         #expect(result.response.headers["Content-Type"] == "text/plain")
+    }
+}
+
+// MARK: - Test Suite: $httpClient Bridge Integration
+
+@Suite("$httpClient — HTTP Bridge Integration")
+struct HTTPClientBridgeTests {
+
+    // ── Mock HTTP Server ───────────────────────────────────────────
+
+    /// Starts a lightweight HTTP/1.1 server on a random local port,
+    /// invokes `body` with the port, and shuts down when `body` returns.
+    private static func withMockHTTPServer(
+        responseStatus: Int = 200,
+        responseHeaders: [String: String] = ["Content-Type": "text/plain"],
+        responseBody: String = "OK",
+        body: (Int) async throws -> Void
+    ) async throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+
+        let bootstrap = ServerBootstrap(group: group)
+            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .childChannelInitializer { channel in
+                channel.pipeline.addHandler(
+                    EchoHTTPHandler(status: responseStatus,
+                                    headers: responseHeaders,
+                                    body: responseBody)
+                )
+            }
+
+        let channel = try await bootstrap.bind(host: "127.0.0.1", port: 0).get()
+        guard let localPort = channel.localAddress?.port else {
+            throw JavaScriptPluginError.httpClientError(reason: "Could not get local port")
+        }
+
+        try await body(localPort)
+        try? await channel.close()
+    }
+
+    /// Minimal HTTP handler that echoes a pre‑configured response to
+    /// every GET / POST request.
+    private final class EchoHTTPHandler: ChannelInboundHandler,
+                                           @unchecked Sendable {
+        typealias InboundIn = ByteBuffer
+
+        let status: Int
+        let headers: [String: String]
+        let body: String
+
+        init(status: Int, headers: [String: String], body: String) {
+            self.status = status; self.headers = headers; self.body = body
+        }
+
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            var buf = unwrapInboundIn(data)
+            guard let request = buf.readString(length: buf.readableBytes),
+                  request.hasPrefix("GET") || request.hasPrefix("POST") else {
+                context.close(promise: nil)
+                return
+            }
+
+            let statusText: String
+            switch status {
+            case 200: statusText = "OK"
+            case 404: statusText = "Not Found"
+            case 500: statusText = "Internal Server Error"
+            default:  statusText = "Unknown"
+            }
+
+            var response = "HTTP/1.1 \(status) \(statusText)\r\n"
+            for (k, v) in headers {
+                response += "\(k): \(v)\r\n"
+            }
+            response += "Content-Length: \(body.utf8.count)\r\n"
+            response += "Connection: close\r\n"
+            response += "\r\n"
+            response += body
+
+            var out = context.channel.allocator.buffer(capacity: response.utf8.count)
+            out.writeString(response)
+            context.writeAndFlush(NIOAny(out), promise: nil)
+            context.close(promise: nil)
+        }
+    }
+
+    // ── Tests: Callback Pattern ────────────────────────────────────
+
+    @Test("$httpClient.get with callback receives response data")
+    func testHTTPClientGetCallback() async throws {
+        try await Self.withMockHTTPServer(responseBody: "hello-from-mock") { port in
+            let executor = JavaScriptPluginExecutor(defaultConfig: ScriptConfiguration(
+                timeoutSeconds: 15, allowNetworkAccess: true
+            ))
+            let request = ScriptHTTPRequest(
+                url: "http://127.0.0.1:\(port)/test",
+                method: "GET", headers: [:]
+            )
+            let response = ScriptHTTPResponse()
+
+            let script = """
+            $httpClient.get(
+                { url: 'http://127.0.0.1:\(port)/test' },
+                function(error, resp, data) {
+                    if (error) {
+                        $response.status = 500;
+                        $response.body = 'Error: ' + error;
+                    } else {
+                        $response.status = resp.status;
+                        $response.headers['X-Bridge-Echo'] = data;
+                        $response.body = 'bridge-ok';
+                    }
+                }
+            );
+            """
+
+            let result = try await executor.execute(
+                script: script, request: request, initialResponse: response
+            )
+
+            #expect(result.response.status == 200)
+            #expect(result.response.body == "bridge-ok")
+            #expect(result.response.headers["X-Bridge-Echo"] == "hello-from-mock")
+        }
+    }
+
+    @Test("$httpClient.post with callback sends and receives data")
+    func testHTTPClientPostCallback() async throws {
+        try await Self.withMockHTTPServer(responseBody: "post-echo") { port in
+            let executor = JavaScriptPluginExecutor(defaultConfig: ScriptConfiguration(
+                timeoutSeconds: 15, allowNetworkAccess: true
+            ))
+            let request = ScriptHTTPRequest(
+                url: "http://127.0.0.1:\(port)/api",
+                method: "POST", headers: [:]
+            )
+
+            let script = """
+            $httpClient.post(
+                {
+                    url: 'http://127.0.0.1:\(port)/api',
+                    body: 'payload',
+                    headers: { 'X-Test': '1' }
+                },
+                function(error, resp, data) {
+                    if (!error) {
+                        $response.status = resp.status;
+                        $response.headers['X-Response-Data'] = data;
+                    }
+                }
+            );
+            """
+
+            let result = try await executor.execute(script: script, request: request)
+
+            #expect(result.response.status == 200)
+            #expect(result.response.headers["X-Response-Data"] == "post-echo")
+        }
+    }
+
+    // ── Tests: Promise Pattern ─────────────────────────────────────
+
+    @Test("$httpClient.get returns a Promise that resolves with response data")
+    func testHTTPClientGetPromise() async throws {
+        try await Self.withMockHTTPServer(
+            responseHeaders: ["X-Server": "mock"],
+            responseBody: "promise-data"
+        ) { port in
+            let executor = JavaScriptPluginExecutor(defaultConfig: ScriptConfiguration(
+                timeoutSeconds: 15, allowNetworkAccess: true
+            ))
+            let request = ScriptHTTPRequest(
+                url: "http://127.0.0.1:\(port)/promise-test",
+                method: "GET", headers: [:]
+            )
+
+            // Use .then() which integrates cleanly with the microtask
+            // drain loop without requiring async/await IIFE support.
+            let script = """
+            var p = $httpClient.get({ url: 'http://127.0.0.1:\(port)/promise-test' });
+            p.then(function(result) {
+                $response.status = result.response.status;
+                $response.headers['X-Promise-Data'] = result.data;
+                $response.headers['X-Promise-Server'] = result.response.headers['x-server'];
+            });
+            """
+
+            let result = try await executor.execute(script: script, request: request)
+
+            #expect(result.response.status == 200)
+            #expect(result.response.headers["X-Promise-Data"] == "promise-data")
+            #expect(result.response.headers["X-Promise-Server"] == "mock")
+        }
+    }
+
+    // ── Tests: Error Handling ──────────────────────────────────────
+
+    @Test("$httpClient.get with invalid URL reports error via callback")
+    func testHTTPClientInvalidURLCallback() async throws {
+        let executor = JavaScriptPluginExecutor(defaultConfig: ScriptConfiguration(
+            timeoutSeconds: 10, allowNetworkAccess: true
+        ))
+        let request = ScriptHTTPRequest(url: "http://test", method: "GET", headers: [:])
+
+        let script = """
+        $httpClient.get(
+            { url: '' },
+            function(error, resp, data) {
+                if (error) {
+                    $response.status = 599;
+                    $response.body = 'Invalid URL: ' + error;
+                }
+            }
+        );
+        """
+
+        let result = try await executor.execute(script: script, request: request)
+        #expect(result.response.status == 599)
+        #expect(result.response.body.contains("Invalid URL"))
+    }
+
+    @Test("Native JS Promise resolution works in the executor poll loop")
+    func testNativePromiseResolution() async throws {
+        let executor = JavaScriptPluginExecutor(defaultConfig: ScriptConfiguration(
+            timeoutSeconds: 5, allowNetworkAccess: false
+        ))
+        let request = ScriptHTTPRequest(url: "http://test", method: "GET", headers: [:])
+
+        // Return a Promise that resolves via .then() chain — this
+        // verifies the microtask drain loop works at all.
+        let script = """
+        var p = new Promise(function(resolve) { resolve(418); });
+        p.then(function(v) {
+            $response.status = v;
+        });
+        // The .then() callback fires as a microtask; the poll loop
+        // must drain it before reading $response.
+        """
+
+        let result = try await executor.execute(script: script, request: request)
+        #expect(result.response.status == 418,
+                 "Native Promise .then() should trigger via microtask drain")
+    }
+
+    @Test("$httpClient.get with invalid URL rejects Promise")
+    func testHTTPClientInvalidURLPromise() async throws {
+        let executor = JavaScriptPluginExecutor(defaultConfig: ScriptConfiguration(
+            timeoutSeconds: 10, allowNetworkAccess: true
+        ))
+        let request = ScriptHTTPRequest(url: "http://test", method: "GET", headers: [:])
+
+        // Uses .then() semantics which are more compatible with the
+        // synchronous microtask drain loop than async/await IIFEs.
+        let script = """
+        $httpClient.get({ url: '' }).then(
+            function(v) { $response.status = 200; },
+            function(e) {
+                $response.status = 599;
+                $response.body = 'Rejected: ' + e.message;
+            }
+        );
+        """
+
+        let result = try await executor.execute(script: script, request: request)
+        #expect(result.response.status == 599)
+        #expect(result.response.body.contains("Rejected"))
+    }
+
+    @Test("$httpClient connection failure reports error via callback")
+    func testHTTPClientConnectionFailureCallback() async throws {
+        let executor = JavaScriptPluginExecutor(defaultConfig: ScriptConfiguration(
+            timeoutSeconds: 10, allowNetworkAccess: true
+        ))
+        let request = ScriptHTTPRequest(url: "http://test", method: "GET", headers: [:])
+
+        // Connect to a port where nothing is listening.
+        let script = """
+        $httpClient.get(
+            { url: 'http://127.0.0.1:19999/timeout' },
+            function(error, resp, data) {
+                if (error) {
+                    $response.status = 502;
+                    $response.body = 'Connection error: ' + error;
+                }
+            }
+        );
+        """
+
+        let result = try await executor.execute(script: script, request: request,
+                                                 config: ScriptConfiguration(
+                                                    timeoutSeconds: 15, allowNetworkAccess: true,
+                                                    httpClientTimeoutSeconds: 2))
+        #expect(result.response.status == 502)
+        #expect(result.response.body.contains("Connection error"))
     }
 }
 
